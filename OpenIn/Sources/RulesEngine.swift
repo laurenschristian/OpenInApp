@@ -3,25 +3,35 @@ import AppKit
 final class RulesEngine: ObservableObject {
     static let shared = RulesEngine()
     @Published var config: AppConfig
+    private let ioQueue = DispatchQueue(label: "openin.config-io", qos: .utility)
+    private var lastWrittenData: Data?
 
     init() {
         self.config = AppConfig.load()
     }
 
+    /// Encodes on main, writes off main so routing a URL never waits on disk.
     func save() {
         objectWillChange.send()
-        config.save()
+        guard let data = config.encoded() else { return }
+        lastWrittenData = data
+        ioQueue.async { try? data.write(to: AppConfig.configURL, options: .atomic) }
     }
 
-    func resolve(url: URL, sourceApp: String?) -> Browser? {
-        let bm = BrowserManager.shared
+    /// Called by the file watcher; skips reloads caused by our own writes.
+    func reloadFromDiskIfChanged() {
+        guard let data = try? Data(contentsOf: AppConfig.configURL), data != lastWrittenData,
+              let fresh = try? JSONDecoder().decode(AppConfig.self, from: data) else { return }
+        lastWrittenData = data
+        config = fresh
+    }
 
-        for rule in config.rules where rule.enabled {
-            if rule.matches(url: url, sourceApp: sourceApp) {
-                return bm.browser(for: rule.targetBrowserID)
+    func resolve(url: URL, sourceApp: String?) -> (rule: Rule, browser: Browser)? {
+        for rule in config.rules where rule.matches(url: url, sourceApp: sourceApp) {
+            if let browser = BrowserManager.shared.browser(for: rule.targetBrowserID) {
+                return (rule, browser)
             }
         }
-
         return nil
     }
 

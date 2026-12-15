@@ -181,6 +181,10 @@ Chrome is launched with `--profile-directory="Profile 2"`.
 
 Firefox is launched with `-P dev-profile`.
 
+Profiles are detected for Brave, Chrome, Edge, Vivaldi, Chromium, Helium and Firefox. A rule's `targetBrowserID` can also name a profile directly: `"com.brave.Browser::Profile 2"`.
+
+macOS may block OpenIn from reading browser data (it then shows only one entry per browser). Either give OpenIn Full Disk Access, or run `make profiles` from a terminal to refresh the cached profile list in `~/.config/openin/profiles.json`.
+
 ## Building from Source
 
 Requirements:

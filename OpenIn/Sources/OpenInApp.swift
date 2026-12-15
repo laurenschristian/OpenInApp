@@ -63,8 +63,8 @@ struct MenuBarView: View {
 
                 ForEach(braveProfiles) { profile in
                     Button {
-                        rulesEngine.config.defaultBrowserID = profile.bundleID
-                        rulesEngine.config.defaultBrowserProfile = profile.profileDir
+                        rulesEngine.config.defaultBrowserID = profile.id
+                        rulesEngine.config.defaultBrowserProfile = nil
                         rulesEngine.save()
                     } label: {
                         HStack(spacing: 6) {
@@ -74,8 +74,7 @@ struct MenuBarView: View {
                             Text(profile.profileName ?? profile.name)
                                 .font(.system(size: 11))
                             Spacer()
-                            if rulesEngine.config.defaultBrowserID == profile.bundleID &&
-                               rulesEngine.config.defaultBrowserProfile == profile.profileDir {
+                            if isDefault(profile) {
                                 Image(systemName: "checkmark")
                                     .font(.system(size: 10, weight: .semibold))
                                     .foregroundStyle(.blue)
@@ -154,6 +153,11 @@ struct MenuBarView: View {
             }
             .keyboardShortcut("q", modifiers: .command)
         }
+    }
+
+    private func isDefault(_ b: Browser) -> Bool {
+        let c = rulesEngine.config
+        return c.defaultBrowserID == b.id || (c.defaultBrowserID == b.bundleID && c.defaultBrowserProfile == b.profileDir)
     }
 
     private func compactURL(_ urlString: String) -> String {

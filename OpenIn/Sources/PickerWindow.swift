@@ -8,6 +8,7 @@ struct PickerView: View {
     let lastUsedBrowserID: String?
     let onPick: (Browser) -> Void
     let onDismiss: () -> Void
+    let onURLChange: (URL) -> Void
     @State private var editableURL: String
     @State private var hoveredID: String?
     @State private var copied = false
@@ -15,13 +16,14 @@ struct PickerView: View {
     @State private var isPresented = false
     @State private var pageTitle: String?
 
-    init(url: URL, browsers: [Browser], sourceApp: String?, lastUsedBrowserID: String?, onPick: @escaping (Browser) -> Void, onDismiss: @escaping () -> Void) {
+    init(url: URL, browsers: [Browser], sourceApp: String?, lastUsedBrowserID: String?, onPick: @escaping (Browser) -> Void, onDismiss: @escaping () -> Void, onURLChange: @escaping (URL) -> Void) {
         self.url = url
         self.browsers = browsers
         self.sourceApp = sourceApp
         self.lastUsedBrowserID = lastUsedBrowserID
         self.onPick = onPick
         self.onDismiss = onDismiss
+        self.onURLChange = onURLChange
         self._editableURL = State(initialValue: url.absoluteString)
     }
 
@@ -48,6 +50,7 @@ struct PickerView: View {
                         .font(.system(size: 13, design: .monospaced))
                         .textFieldStyle(.plain)
                         .lineLimit(1)
+                        .onChange(of: editableURL) { _, _ in onURLChange(resolvedURL) }
 
                     Button(action: copyURL) {
                         Image(systemName: copied ? "checkmark" : "doc.on.doc")
@@ -81,7 +84,7 @@ struct PickerView: View {
                         .foregroundStyle(.white.opacity(0.7))
                         .lineLimit(1)
                         .truncationMode(.tail)
-                        .frame(maxWidth: 540)
+                        .frame(maxWidth: 640)
                 }
 
                 // Source app
@@ -100,7 +103,7 @@ struct PickerView: View {
 
                 // Browser row - always single horizontal line
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 16) {
+                    HStack(spacing: 8) {
                         ForEach(Array(sortedBrowsers.enumerated()), id: \.element.id) { index, browser in
                             BrowserCard(
                                 browser: browser,
@@ -115,7 +118,7 @@ struct PickerView: View {
                     .padding(.horizontal, 4)
                 }
             }
-            .frame(maxWidth: 600)
+            .frame(maxWidth: 860)
             .fixedSize(horizontal: true, vertical: true)
             .padding(28)
             .background(
@@ -226,12 +229,13 @@ struct BrowserCard: View {
                     }
                 }
 
-                Text(browser.name)
+                Text(browser.profileName ?? browser.name)
                     .font(.system(size: 10, weight: .medium))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
                     .truncationMode(.tail)
-                    .frame(maxWidth: 80)
+                    .frame(width: 64)
+                    .help(browser.name)
 
                 // Simple number shortcut - just the number, no Cmd
                 if index >= 1 && index <= 9 {
@@ -259,7 +263,8 @@ struct BrowserCard: View {
 
     private func profileColor(for name: String) -> Color {
         let colors: [Color] = [.blue, .purple, .orange, .green, .pink, .teal, .indigo]
-        let hash = abs(name.hashValue)
+        // String.hashValue is seeded per launch; use a stable sum so a profile keeps its color
+        let hash = name.unicodeScalars.reduce(0) { $0 &+ Int($1.value) }
         return colors[hash % colors.count]
     }
 }
@@ -270,12 +275,14 @@ final class PickerWindowController {
     static let shared = PickerWindowController()
     private var window: NSWindow?
     private var localMonitor: Any?
-    private var completionHandler: ((Browser?) -> Void)?
+    private var completionHandler: ((Browser?, URL) -> Void)?
+    private var currentURL: URL?
 
-    func show(url: URL, browsers: [Browser], sourceApp: String? = nil, completion: @escaping (Browser?) -> Void) {
+    func show(url: URL, browsers: [Browser], sourceApp: String? = nil, completion: @escaping (Browser?, URL) -> Void) {
         dismiss()
 
         self.completionHandler = completion
+        self.currentURL = url
         let lastUsed = RulesEngine.shared.lastUsedBrowser(forHost: url.host ?? "")
 
         let pickerView = PickerView(
@@ -288,6 +295,9 @@ final class PickerWindowController {
             },
             onDismiss: { [weak self] in
                 self?.finish(with: nil)
+            },
+            onURLChange: { [weak self] in
+                self?.currentURL = $0
             }
         )
 
@@ -352,9 +362,10 @@ final class PickerWindowController {
 
     private func finish(with browser: Browser?) {
         let handler = completionHandler
+        let url = currentURL
         completionHandler = nil
-        handler?(browser)
         dismiss()
+        if let url { handler?(browser, url) }
     }
 
     func dismiss() {

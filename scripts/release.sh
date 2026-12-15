@@ -23,18 +23,10 @@ sed -i '' "s/MARKETING_VERSION = [0-9]*\.[0-9]*\.[0-9]*/MARKETING_VERSION = $VER
 # Update version in About tab
 find "$PROJECT_DIR/OpenIn/Sources" -name "*.swift" -exec sed -i '' "s/v[0-9]*\.[0-9]*\.[0-9]*\"/v$VERSION\"/g" {} +
 
-# Build Release
 cd "$PROJECT_DIR"
-xcodebuild -project OpenIn.xcodeproj -scheme OpenIn -configuration Release \
-    CODE_SIGN_IDENTITY="Apple Development: lg@mail12.me (ZRP7TYYLP8)" \
-    CODE_SIGN_STYLE=Manual build 2>&1 | tail -3
-
-BUILD_APP="$HOME/Library/Developer/Xcode/DerivedData/OpenIn-fxycohgyqzmibsgfmyjexqnzusch/Build/Products/Release/OpenIn.app"
-
-if [ ! -d "$BUILD_APP" ]; then
-    echo "ERROR: Build failed - app not found"
-    exit 1
-fi
+BUILD_APP="$PROJECT_DIR/build/OpenIn.app"
+"$PROJECT_DIR/scripts/build.sh" "$VERSION" 2>&1 | grep -E "error:|OpenIn.app"
+[ -d "$BUILD_APP" ] || { echo "ERROR: Build failed - app not found"; exit 1; }
 
 echo "==> Creating release assets..."
 rm -rf "$RELEASE_DIR"
@@ -73,6 +65,7 @@ fi
 
 ZIP_SIZE=$(stat -f%z "$RELEASE_DIR/OpenIn-v$VERSION.zip")
 
+if [ -n "${SIGNATURE:-}" ] && [[ "$SIGNATURE" == *edSignature* ]]; then
 echo "==> Updating appcast.xml..."
 cat > "$PROJECT_DIR/appcast.xml" << APPCAST
 <?xml version="1.0" encoding="utf-8"?>
@@ -96,6 +89,9 @@ cat > "$PROJECT_DIR/appcast.xml" << APPCAST
     </channel>
 </rss>
 APPCAST
+else
+    echo "WARNING: no Sparkle signature, appcast.xml left unchanged"
+fi
 
 echo "==> Installing to /Applications..."
 killall OpenIn 2>/dev/null || true
@@ -105,8 +101,8 @@ cp -R "$BUILD_APP" /Applications/OpenIn.app
 
 echo "==> Committing..."
 cd "$PROJECT_DIR"
-git add -A
-git commit -m "v$VERSION release"
+git add appcast.xml OpenIn.xcodeproj/project.pbxproj OpenIn/Sources
+git commit -m "v$VERSION release" || true
 git push
 
 echo "==> Creating GitHub release..."
@@ -119,13 +115,13 @@ gh release create "v$VERSION" \
     --generate-notes
 
 # Update homebrew tap
-BREW_TAP="$HOME/Documents/GitHub/Personal/homebrew-tap"
+BREW_TAP="$HOME/Documents/GitHub/personal/homebrew-tap"
 if [ -d "$BREW_TAP" ]; then
     SHA=$(shasum -a 256 "$RELEASE_DIR/OpenIn-v$VERSION.dmg" | awk '{print $1}')
     sed -i '' "s/version \".*\"/version \"$VERSION\"/" "$BREW_TAP/Casks/openin.rb"
     sed -i '' "s/sha256 \".*\"/sha256 \"$SHA\"/" "$BREW_TAP/Casks/openin.rb"
     cd "$BREW_TAP"
-    git add -A && git commit -m "Update OpenIn to v$VERSION" && git push
+    git add Casks/openin.rb && git commit -m "Update OpenIn to v$VERSION" && git push
     cd "$PROJECT_DIR"
     echo "==> Homebrew tap updated"
 fi

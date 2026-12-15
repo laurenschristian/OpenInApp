@@ -8,19 +8,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var hotKeyRef: EventHotKeyRef?
     private var lastRoutedURL: URL?
     private var lastSourceApp: String?
-    private var configWatcher: DispatchSourceFileSystemObject?
+    private var configWatchers: [DispatchSourceFileSystemObject] = []
     private var hudWindow: NSWindow?
     let updaterController = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil)
 
-    func applicationDidFinishLaunching(_ notification: Notification) {
+    // Registered before launch finishes so the URL that cold-launched us is not dropped
+    func applicationWillFinishLaunching(_ notification: Notification) {
         NSAppleEventManager.shared().setEventHandler(
             self,
             andSelector: #selector(handleGetURL(_:withReply:)),
             forEventClass: AEEventClass(kInternetEventClass),
             andEventID: AEEventID(kAEGetURL)
         )
+    }
 
-        BrowserManager.shared.reload()
+    func applicationDidFinishLaunching(_ notification: Notification) {
         syncLoginItem()
         registerGlobalHotkey()
         startConfigWatcher()
@@ -70,45 +72,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let browsers = BrowserManager.shared.browserOptions
         guard !browsers.isEmpty else { return }
 
-        PickerWindowController.shared.show(url: url, browsers: browsers, sourceApp: lastSourceApp) { [weak self] chosen in
-            if let browser = chosen {
-                browser.open(url)
-                RulesEngine.shared.recordURL(url, browserID: browser.bundleID, sourceApp: self?.lastSourceApp)
-            }
+        let source = lastSourceApp
+        PickerWindowController.shared.show(url: url, browsers: browsers, sourceApp: source) { chosen, finalURL in
+            guard let browser = chosen else { return }
+            browser.open(finalURL)
+            RulesEngine.shared.recordURL(finalURL, browserID: browser.id, sourceApp: source)
         }
     }
 
     // MARK: - Config File Watcher
 
+    // Directory watch catches atomic replaces; file watch catches in-place writes
     private func startConfigWatcher() {
-        let path = AppConfig.configURL.path
-        let fd = open(path, O_EVTONLY)
-        guard fd >= 0 else { return }
-
-        let source = DispatchSource.makeFileSystemObjectSource(
-            fileDescriptor: fd,
-            eventMask: [.write, .delete, .rename],
-            queue: .main
-        )
-
-        source.setEventHandler { [weak self, weak source] in
-            RulesEngine.shared.config = AppConfig.load()
-            RulesEngine.shared.objectWillChange.send()
-
-            // Re-watch if file was replaced (delete+rename from atomic writes)
-            guard let flags = source?.data else { return }
-            if flags.contains(.delete) || flags.contains(.rename) {
-                self?.configWatcher?.cancel()
-                self?.configWatcher = nil
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                    self?.startConfigWatcher()
-                }
+        configWatchers = [AppConfig.configURL.deletingLastPathComponent(), AppConfig.configURL].compactMap { url in
+            let fd = open(url.path, O_EVTONLY)
+            guard fd >= 0 else { return nil }
+            let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .extend, .delete, .rename], queue: .main)
+            source.setEventHandler { [weak self, weak source] in
+                RulesEngine.shared.reloadFromDiskIfChanged()
+                // The file was replaced: re-arm so the file watch follows the new inode
+                if let flags = source?.data, !flags.isDisjoint(with: [.delete, .rename]) { self?.restartConfigWatcher() }
             }
+            source.setCancelHandler { close(fd) }
+            source.resume()
+            return source
         }
+    }
 
-        source.setCancelHandler { close(fd) }
-        source.resume()
-        configWatcher = source
+    private func restartConfigWatcher() {
+        configWatchers.forEach { $0.cancel() }
+        configWatchers = []
+        DispatchQueue.main.async { [weak self] in self?.startConfigWatcher() }
     }
 
     // MARK: - Floating HUD Notification
@@ -220,19 +214,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func routeURL(_ url: URL, sourceApp: String?) {
         let engine = RulesEngine.shared
         let bm = BrowserManager.shared
-
         let cleanURL = engine.config.rewriteURL(url)
+        let host = cleanURL.host ?? cleanURL.absoluteString
 
-        // Store for hotkey re-invocation
         lastRoutedURL = cleanURL
         lastSourceApp = sourceApp
 
-        // Try rules
-        if let browser = engine.resolve(url: cleanURL, sourceApp: sourceApp) {
-            let rule = engine.config.rules.first { $0.matches(url: cleanURL, sourceApp: sourceApp) && $0.enabled }
-            browser.open(cleanURL, profile: rule?.browserProfile, incognito: rule?.openIncognito ?? false)
-            engine.recordURL(cleanURL, browserID: browser.bundleID, sourceApp: sourceApp)
-            showHUD(browserName: browser.name, host: cleanURL.host ?? cleanURL.absoluteString)
+        if let (rule, browser) = engine.resolve(url: cleanURL, sourceApp: sourceApp) {
+            browser.open(cleanURL, profile: rule.browserProfile, incognito: rule.openIncognito)
+            engine.recordURL(cleanURL, browserID: browser.id, sourceApp: sourceApp)
+            showHUD(browserName: browser.name, host: host)
             return
         }
 
@@ -243,36 +234,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             openConfig.activates = engine.config.activateBrowser
             NSWorkspace.shared.open([cleanURL], withApplicationAt: appURL, configuration: openConfig)
             engine.recordURL(cleanURL, browserID: native.bundleID, sourceApp: sourceApp)
-            showHUD(browserName: native.name, host: cleanURL.host ?? cleanURL.absoluteString)
+            showHUD(browserName: native.name, host: host)
             return
         }
 
-        // If picker is disabled and no rule matched, use configured default
-        if !engine.config.showPickerOnNoMatch {
-            if let defaultID = engine.config.defaultBrowserID,
-               let browser = bm.browser(for: defaultID) {
-                browser.open(cleanURL, profile: engine.config.defaultBrowserProfile)
-                engine.recordURL(cleanURL, browserID: defaultID, sourceApp: sourceApp)
-                showHUD(browserName: browser.name, host: cleanURL.host ?? cleanURL.absoluteString)
-            } else {
-                NSWorkspace.shared.open(cleanURL)
-            }
-            return
-        }
-
-        // Show picker with profiles
         let browsers = bm.browserOptions
-        guard !browsers.isEmpty else {
-            NSWorkspace.shared.open(cleanURL)
+        if !engine.config.showPickerOnNoMatch || browsers.isEmpty {
+            if let defaultID = engine.config.defaultBrowserID, let browser = bm.browser(for: defaultID) {
+                browser.open(cleanURL, profile: browser.profileDir == nil ? engine.config.defaultBrowserProfile : nil)
+                engine.recordURL(cleanURL, browserID: browser.id, sourceApp: sourceApp)
+                showHUD(browserName: browser.name, host: host)
+            } else {
+                bm.openFallback(cleanURL)
+            }
             return
         }
 
-        PickerWindowController.shared.show(url: cleanURL, browsers: browsers, sourceApp: sourceApp) { chosen in
-            if let browser = chosen {
-                browser.open(cleanURL)
-                engine.recordURL(cleanURL, browserID: browser.bundleID, sourceApp: sourceApp)
-            }
+        PickerWindowController.shared.show(url: cleanURL, browsers: browsers, sourceApp: sourceApp) { chosen, finalURL in
+            guard let browser = chosen else { return }
+            browser.open(finalURL)
+            engine.recordURL(finalURL, browserID: browser.id, sourceApp: sourceApp)
         }
+        // Pick up new or renamed browser profiles for next time, off the hot path
+        bm.reloadInBackground()
     }
 
     func syncLoginItem() {

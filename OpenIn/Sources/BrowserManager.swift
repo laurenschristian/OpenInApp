@@ -6,19 +6,33 @@ final class BrowserManager: ObservableObject {
     @Published var browserOptions: [Browser] = []
     private let selfBundleID = Bundle.main.bundleIdentifier ?? "com.lgn.openin"
 
-    private static let chromiumProfilePaths: [String: String] = [
+    static let chromiumProfilePaths: [String: String] = [
         "com.brave.browser": "BraveSoftware/Brave-Browser",
+        "com.brave.browser.beta": "BraveSoftware/Brave-Browser-Beta",
+        "com.brave.browser.nightly": "BraveSoftware/Brave-Browser-Nightly",
         "com.google.chrome": "Google/Chrome",
+        "com.google.chrome.beta": "Google/Chrome Beta",
+        "com.google.chrome.dev": "Google/Chrome Dev",
+        "com.google.chrome.canary": "Google/Chrome Canary",
         "org.chromium.chromium": "Chromium",
         "com.microsoft.edgemac": "Microsoft Edge",
+        "com.microsoft.edgemac.beta": "Microsoft Edge Beta",
+        "com.microsoft.edgemac.dev": "Microsoft Edge Dev",
         "com.vivaldi.vivaldi": "Vivaldi",
+        "net.imput.helium": "net.imput.helium",
     ]
+    private let reloadQueue = DispatchQueue(label: "openin.browsers", qos: .userInitiated)
 
     init() {
         reload()
     }
 
-    func reload() {
+    func reloadInBackground() {
+        let pinned = RulesEngine.shared.config.pinnedBrowserIDs
+        reloadQueue.async { [weak self] in self?.reload(pinned: pinned) }
+    }
+
+    func reload(pinned pinnedIDs: [String]? = nil) {
         var seen = Set<String>()
         var result: [Browser] = []
 
@@ -45,7 +59,7 @@ final class BrowserManager: ObservableObject {
         var options: [Browser] = []
         for browser in result {
             let profiles = detectProfiles(for: browser)
-            if profiles.isEmpty {
+            if profiles.count <= 1 {
                 options.append(browser)
             } else {
                 for (dir, displayName) in profiles {
@@ -60,8 +74,7 @@ final class BrowserManager: ObservableObject {
         }
 
         // Sort options: pinned profiles first, then alphabetical
-        let config = AppConfig.load()
-        let pinned = config.pinnedBrowserIDs
+        let pinned = pinnedIDs ?? RulesEngine.shared.config.pinnedBrowserIDs
 
         options.sort { a, b in
             let aPin = pinned.firstIndex(of: a.id)
@@ -85,8 +98,30 @@ final class BrowserManager: ObservableObject {
         }
     }
 
+    /// Accepts a bare bundle ID or a profile option ID ("bundle::profileDir").
     func browser(for id: String) -> Browser? {
-        browsers.first { $0.bundleID.lowercased() == id.lowercased() }
+        let key = id.lowercased()
+        if let option = browserOptions.first(where: { $0.id.lowercased() == key }) { return option }
+        let bid = key.components(separatedBy: "::")[0]
+        guard let base = browsers.first(where: { $0.bundleID.lowercased() == bid }) else { return nil }
+        if key.contains("::") {
+            let dir = String(id[id.range(of: "::")!.upperBound...])
+            return Browser(bundleID: base.bundleID, name: base.name, profileDir: dir, profileName: dir)
+        }
+        return base
+    }
+
+    /// Last resort when the target app is gone: never hand the URL back to LaunchServices, which would route it to OpenIn again.
+    func openFallback(_ url: URL, excluding bundleID: String? = nil) {
+        let config = RulesEngine.shared.config
+        if let id = config.defaultBrowserID, let b = browser(for: id),
+           b.bundleID.lowercased() != bundleID?.lowercased() {
+            b.open(url, profile: b.profileDir == nil ? config.defaultBrowserProfile : nil)
+            return
+        }
+        guard let b = browsers.first(where: { $0.bundleID.lowercased() != bundleID?.lowercased() }),
+              let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: b.bundleID) else { return }
+        NSWorkspace.shared.open([url], withApplicationAt: appURL, configuration: NSWorkspace.OpenConfiguration())
     }
 
     func browserOption(for id: String) -> Browser? {
@@ -121,9 +156,26 @@ final class BrowserManager: ObservableObject {
         return []
     }
 
+    // macOS blocks unsigned/ad-hoc apps from reading other apps' data without Full Disk Access,
+    // so remember the last good read in ~/.config/openin/profiles.json (also seedable via `make profiles`).
+    static let profileCacheURL = AppConfig.configURL.deletingLastPathComponent().appendingPathComponent("profiles.json")
+
+    private func cachedProfiles(_ key: String, fresh: [(String, String)]?) -> [(dir: String, name: String)] {
+        var cache = (try? Data(contentsOf: Self.profileCacheURL))
+            .flatMap { try? JSONDecoder().decode([String: [[String]]].self, from: $0) } ?? [:]
+        if let fresh {
+            let rows = fresh.map { [$0.0, $0.1] }
+            if cache[key] != rows {
+                cache[key] = rows
+                if let data = try? JSONEncoder().encode(cache) { try? data.write(to: Self.profileCacheURL, options: .atomic) }
+            }
+            return fresh
+        }
+        return (cache[key] ?? []).compactMap { $0.count == 2 ? ($0[0], $0[1]) : nil }
+    }
+
     private func detectChromiumProfiles(appSupportSubdir: String) -> [(dir: String, name: String)] {
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        let localStateURL = home
+        let localStateURL = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support")
             .appendingPathComponent(appSupportSubdir)
             .appendingPathComponent("Local State")
@@ -132,47 +184,41 @@ final class BrowserManager: ObservableObject {
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let profile = json["profile"] as? [String: Any],
               let infoCache = profile["info_cache"] as? [String: Any] else {
-            return []
+            return cachedProfiles(appSupportSubdir, fresh: nil)
         }
 
         var profiles: [(String, String)] = []
         for (dirName, value) in infoCache {
-            guard let info = value as? [String: Any] else { continue }
-            let displayName = info["name"] as? String ?? dirName
-            profiles.append((dirName, displayName))
+            guard let info = value as? [String: Any], info["is_ephemeral"] as? Bool != true else { continue }
+            profiles.append((dirName, info["name"] as? String ?? dirName))
         }
-
-        profiles.sort { $0.0.localizedCaseInsensitiveCompare($1.0) == .orderedAscending }
-        return profiles
+        profiles.sort { $0.0.localizedStandardCompare($1.0) == .orderedAscending }
+        return cachedProfiles(appSupportSubdir, fresh: profiles)
     }
 
     private func detectFirefoxProfiles() -> [(dir: String, name: String)] {
         let home = FileManager.default.homeDirectoryForCurrentUser
         let iniURL = home.appendingPathComponent("Library/Application Support/Firefox/profiles.ini")
 
-        guard let contents = try? String(contentsOf: iniURL, encoding: .utf8) else { return [] }
+        guard let contents = try? String(contentsOf: iniURL, encoding: .utf8) else {
+            return cachedProfiles("Firefox", fresh: nil)
+        }
 
         var profiles: [(String, String)] = []
         var currentName: String?
         var currentPath: String?
-        var currentIsRelative: Bool?
 
+        // `-P` takes the profile name, so the name doubles as the profile "dir"
         func flush() {
-            if let name = currentName, let path = currentPath {
-                let dir = (currentIsRelative == true) ? path : path
-                profiles.append((dir, name))
+            if let name = currentName, currentPath != nil {
+                profiles.append((name, name))
             }
             currentName = nil
             currentPath = nil
-            currentIsRelative = nil
         }
 
         for line in contents.components(separatedBy: .newlines) {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed.hasPrefix("[Profile") {
-                flush()
-                continue
-            }
             if trimmed.hasPrefix("[") {
                 flush()
                 continue
@@ -184,12 +230,11 @@ final class BrowserManager: ObservableObject {
             switch key {
             case "Name": currentName = val
             case "Path": currentPath = val
-            case "IsRelative": currentIsRelative = (val == "1")
             default: break
             }
         }
         flush()
 
-        return profiles
+        return cachedProfiles("Firefox", fresh: profiles)
     }
 }

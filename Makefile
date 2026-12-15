@@ -8,7 +8,7 @@ INSTALL_PATH := /Applications/$(APP_NAME).app
 RELEASE_DIR := release
 VERSION := $(shell defaults read "$$(pwd)/$(BUILD_DIR)/Build/Products/$(CONFIG)/$(APP_NAME).app/Contents/Info" CFBundleShortVersionString 2>/dev/null || echo "0.0.0")
 
-.PHONY: bootstrap build install uninstall clean release run
+.PHONY: bootstrap build install uninstall clean release run profiles
 
 bootstrap:
 	@./scripts/bootstrap.sh
@@ -41,3 +41,7 @@ release: build
 
 run: build
 	open $(APP_PATH)
+
+# Refresh the browser profile cache OpenIn falls back to when macOS blocks it from reading browser data
+profiles:
+	@./scripts/sync-profiles.py

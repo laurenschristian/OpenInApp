@@ -13,68 +13,63 @@ struct Browser: Identifiable, Codable, Hashable {
         return bundleID
     }
 
+    private static var iconCache: [String: NSImage] = [:]
+
     var icon: NSImage {
-        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else {
-            return NSWorkspace.shared.icon(for: .applicationBundle)
-        }
-        return NSWorkspace.shared.icon(forFile: url.path)
+        if let cached = Self.iconCache[bundleID] { return cached }
+        let image = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)
+            .map { NSWorkspace.shared.icon(forFile: $0.path) } ?? NSWorkspace.shared.icon(for: .applicationBundle)
+        Self.iconCache[bundleID] = image
+        return image
     }
+
+    var isChromium: Bool {
+        let bid = bundleID.lowercased()
+        return BrowserManager.chromiumProfilePaths[bid] != nil
+            || ["chrome", "chromium", "brave", "edge", "vivaldi", "thebrowser", "helium", "opera"].contains { bid.contains($0) }
+    }
+
+    var isFirefox: Bool { bundleID.lowercased().contains("firefox") }
 
     func open(_ url: URL, profile: String? = nil, incognito: Bool = false) {
-        let effectiveProfile = profile ?? profileDir
-
-        if effectiveProfile != nil || incognito {
-            openWithArgs(url, profile: effectiveProfile, incognito: incognito)
+        guard let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else {
+            BrowserManager.shared.openFallback(url, excluding: bundleID)
             return
         }
-
+        let activate = RulesEngine.shared.config.activateBrowser
         let config = NSWorkspace.OpenConfiguration()
-        config.activates = AppConfig.load().activateBrowser
-        guard let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else { return }
-        NSWorkspace.shared.open([url], withApplicationAt: appURL, configuration: config)
-    }
-
-    private func openWithArgs(_ url: URL, profile: String?, incognito: Bool) {
-        guard let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else { return }
-        let bid = bundleID.lowercased()
-        let activate = AppConfig.load().activateBrowser
-        let isChromium = bid.contains("chrome") || bid.contains("chromium") || bid.contains("brave") || bid.contains("edge") || bid.contains("vivaldi") || bid.contains("arc")
-        let isFirefox = bid.contains("firefox")
-
-        guard let bundle = Bundle(url: appURL),
-              let execURL = bundle.executableURL else {
-            open(url)
-            return
-        }
+        config.activates = activate
 
         var args: [String] = []
-
+        let effectiveProfile = profile ?? profileDir
         if isChromium {
             if incognito { args.append("--incognito") }
-            if let profile = profile { args.append("--profile-directory=\(profile)") }
+            if let effectiveProfile { args.append("--profile-directory=\(effectiveProfile)") }
         } else if isFirefox {
             if incognito { args.append("-private-window") }
-            if let profile = profile { args.append(contentsOf: ["-P", profile]) }
+            if let effectiveProfile { args.append(contentsOf: ["-P", effectiveProfile]) }
         }
 
-        args.append(url.absoluteString)
+        guard !args.isEmpty else {
+            NSWorkspace.shared.open([url], withApplicationAt: appURL, configuration: config)
+            return
+        }
 
-        let process = Process()
-        process.executableURL = execURL
-        process.arguments = args
-        try? process.run()
-
-        // Activate on current Space - don't switch to the browser's Space
-        if activate {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [bundleID] in
-                guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first else { return }
-                // activateIgnoringOtherApps brings the app forward on the CURRENT space
-                // The browser will create/reuse a window here instead of switching spaces
-                app.activate(options: [.activateIgnoringOtherApps])
+        // A running browser ignores launch args; a fresh instance hands them to the running one and exits.
+        // Launching via LaunchServices (not Process) keeps TCC prompts attributed to the browser, not OpenIn.
+        config.arguments = args + [url.absoluteString]
+        config.createsNewApplicationInstance = true
+        let bid = bundleID
+        NSWorkspace.shared.openApplication(at: appURL, configuration: config) { _, _ in
+            guard activate else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: bid)
+                    .min(by: { ($0.launchDate ?? .distantFuture) < ($1.launchDate ?? .distantFuture) }) else { return }
+                NSApp.yieldActivation(to: app)
+                app.activate(from: .current, options: [])
             }
         }
     }
-
 }
 
 struct Rule: Identifiable, Codable {
@@ -115,6 +110,15 @@ struct Rule: Identifiable, Codable {
         timeEnd = try? c.decode(String.self, forKey: .timeEnd)
     }
 
+    private static var regexCache: [String: NSRegularExpression] = [:]
+
+    static func regex(_ pattern: String) -> NSRegularExpression? {
+        if let cached = regexCache[pattern] { return cached }
+        let compiled = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive)
+        regexCache[pattern] = compiled
+        return compiled
+    }
+
     var hasTimeWindow: Bool {
         Self.minutesOfDay(timeStart) != nil && Self.minutesOfDay(timeEnd) != nil
     }
@@ -146,8 +150,7 @@ struct Rule: Identifiable, Codable {
         let fullURL = url.absoluteString
 
         if isRegex {
-            return (try? NSRegularExpression(pattern: pattern, options: .caseInsensitive))
-                .map { $0.firstMatch(in: fullURL, range: NSRange(fullURL.startIndex..., in: fullURL)) != nil } ?? false
+            return Self.regex(pattern)?.firstMatch(in: fullURL, range: NSRange(fullURL.startIndex..., in: fullURL)) != nil
         }
 
         // Glob-style matching
@@ -252,6 +255,8 @@ struct AppConfig: Codable {
         "s_cid", "sc_cmp", "sc_uid"
     ]
 
+    static let trackingParamSet = Set(defaultTrackingParams.map { $0.lowercased() })
+
     static let configURL: URL = {
         let dir = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".config/openin")
@@ -267,10 +272,14 @@ struct AppConfig: Codable {
         return config
     }
 
-    func save() {
+    func encoded() -> Data? {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        guard let data = try? encoder.encode(self) else { return }
+        return try? encoder.encode(self)
+    }
+
+    func save() {
+        guard let data = encoded() else { return }
         try? data.write(to: Self.configURL, options: .atomic)
     }
 
@@ -299,7 +308,7 @@ struct AppConfig: Codable {
 
         // Strip tracking params (case-insensitive comparison)
         if stripTrackingParams, let queryItems = components.queryItems {
-            let trackingSet = Set(Self.defaultTrackingParams.map { $0.lowercased() })
+            let trackingSet = Self.trackingParamSet
             let filtered = queryItems.filter { item in
                 !trackingSet.contains(item.name.lowercased())
             }
@@ -317,8 +326,7 @@ struct AppConfig: Codable {
             case .forceHTTPS:
                 components.scheme = "https"
             case .regexReplace(let pattern, let replacement):
-                if var str = components.string,
-                   let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) {
+                if var str = components.string, let regex = Rule.regex(pattern) {
                     str = regex.stringByReplacingMatches(in: str, range: NSRange(str.startIndex..., in: str), withTemplate: replacement)
                     if let newComponents = URLComponents(string: str) {
                         components = newComponents

@@ -66,6 +66,8 @@ struct GeneralTab: View {
                     get: { rulesEngine.config.defaultBrowserID ?? "" },
                     set: {
                         rulesEngine.config.defaultBrowserID = $0.isEmpty ? nil : $0
+                        rulesEngine.config.defaultBrowserProfile = nil
+                        rulesEngine.config.showPickerOnNoMatch = $0.isEmpty
                         rulesEngine.save()
                     }
                 )) {
@@ -387,7 +389,6 @@ struct RuleEditorView: View {
     @State private var isRegex = false
     @State private var sourceApp = ""
     @State private var targetBrowserID = ""
-    @State private var browserProfile = ""
     @State private var openIncognito = false
     @State private var timeWindowEnabled = false
     @State private var timeStartDate = Calendar.current.date(from: DateComponents(hour: 9, minute: 0)) ?? Date()
@@ -410,13 +411,10 @@ struct RuleEditorView: View {
 
                 Picker("Open with:", selection: $targetBrowserID) {
                     Text("Select...").tag("")
-                    ForEach(browserManager.browsers) { browser in
-                        Text(browser.name).tag(browser.bundleID)
+                    ForEach(browserManager.browserOptions) { browser in
+                        Text(browser.name).tag(browser.id)
                     }
                 }
-
-                TextField("Browser profile (optional):", text: $browserProfile)
-                    .font(.system(.body, design: .monospaced))
 
                 Toggle("Open in private/incognito mode", isOn: $openIncognito)
 
@@ -443,7 +441,7 @@ struct RuleEditorView: View {
                         isRegex: isRegex,
                         sourceAppBundleID: sourceApp.isEmpty ? nil : sourceApp,
                         targetBrowserID: targetBrowserID,
-                        browserProfile: browserProfile.isEmpty ? nil : browserProfile,
+                        browserProfile: nil,
                         openIncognito: openIncognito,
                         timeStart: timeWindowEnabled ? hhmm(timeStartDate) : nil,
                         timeEnd: timeWindowEnabled ? hhmm(timeEndDate) : nil
@@ -464,8 +462,9 @@ struct RuleEditorView: View {
                 pattern = rule.pattern
                 isRegex = rule.isRegex
                 sourceApp = rule.sourceAppBundleID ?? ""
-                targetBrowserID = rule.targetBrowserID
-                browserProfile = rule.browserProfile ?? ""
+                // Older rules store bundle ID + profile separately; map them onto one picker option
+                let legacyID = rule.browserProfile.map { "\(rule.targetBrowserID)::\($0)" }
+                targetBrowserID = browserManager.browser(for: legacyID ?? rule.targetBrowserID)?.id ?? rule.targetBrowserID
                 openIncognito = rule.openIncognito
                 timeWindowEnabled = rule.hasTimeWindow
                 if let start = date(fromHHMM: rule.timeStart) { timeStartDate = start }
